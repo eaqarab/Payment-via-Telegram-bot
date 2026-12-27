@@ -1,293 +1,693 @@
+
 import os
 import sqlite3
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
 )
 
-# ---------------- إعدادات البوت ----------------
-BOT_TOKEN = os.getenv("BOT_TOKEN", "PUT_YOUR_BOT_TOKEN_HERE")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))  # رقم حساب المشرف في تيليجرام
+# ================= الإعدادات =================
 
-# عدّل أسماء الباقات وأسعارها كما تريد
-PACKAGES = {
-    "p1": {"name": "الباقة الصغيرة", "price": "5,000 دينار"},
-    "p2": {"name": "الباقة المتوسطة", "price": "10,000 دينار"},
-    "p3": {"name": "الباقة الكبيرة", "price": "20,000 دينار"},
-}
-
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "orders.db")
+
+WAIT_ACCOUNT = "wait_account"
+WAIT_CARD_NUMBER = "wait_card_number"
+WAIT_CARD_PHOTO = "wait_card_photo"
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-WAIT_ACCOUNT_ID = "wait_account_id"
-WAIT_RECEIPT = "wait_receipt"
 
+# ================= قاعدة البيانات =================
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 def init_db():
     with db() as conn:
+        # لا نحذف أو نغيّر جدول الطلبات القديم
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS orders (
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                blocked INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS topups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 username TEXT,
                 account_id TEXT NOT NULL,
-                package_key TEXT NOT NULL,
-                package_name TEXT NOT NULL,
-                price TEXT NOT NULL,
-                receipt_file_id TEXT NOT NULL,
+                card_number TEXT,
+                photo_file_id TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                reviewed_at TEXT
             )
         """)
 
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_topups_status
+            ON topups(status)
+        """)
 
-def main_keyboard():
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_topups_user
+            ON topups(user_id)
+        """)
+
+
+# ================= المستخدمون =================
+
+def save_user(user):
+    timestamp = now()
+    username = user.username or ""
+    full_name = user.full_name or ""
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO users
+            (user_id, username, full_name, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name,
+                last_seen = excluded.last_seen
+        """, (
+            user.id,
+            username,
+            full_name,
+            timestamp,
+            timestamp,
+        ))
+
+
+def is_blocked(user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT blocked FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+    return bool(row and row["blocked"])
+
+
+def user_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛒 شراء / شحن", callback_data="buy")],
-        [InlineKeyboardButton("📦 الباقات والأسعار", callback_data="packages")],
-        [InlineKeyboardButton("ℹ️ التعليمات", callback_data="help")]
+        [InlineKeyboardButton(
+            "💳 تعبئة رصيد",
+            callback_data="topup:start"
+        )],
+        [InlineKeyboardButton(
+            "📋 طلباتي السابقة",
+            callback_data="my:requests"
+        )],
     ])
 
 
-def packages_text():
-    lines = ["📦 الباقات المتاحة:"]
-    for item in PACKAGES.values():
-        lines.append(f"• {item['name']} — {item['price']}")
-    return "\n".join(lines)
-
+# ================= لوحة المستخدم =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text(
-        "أهلاً بك في بوت الشحن 🤖\nاختر من القائمة:",
-        reply_markup=main_keyboard()
+
+    user = update.effective_user
+    save_user(user)
+
+    if is_blocked(user.id):
+        await update.effective_message.reply_text(
+            "حسابك موقوف. يرجى التواصل مع الإدارة."
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "أهلاً بك في بوت تعبئة الرصيد 💳\n\n"
+        "اختر الخدمة المطلوبة:",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+    await update.effective_message.reply_text(
+        "اضغط على تعبئة رصيد للبدء:",
+        reply_markup=user_keyboard(),
     )
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text(
-        "تم إلغاء العملية. يمكنك البدء من جديد بالضغط على /start",
-        reply_markup=main_keyboard()
+
+    await update.effective_message.reply_text(
+        "تم إلغاء العملية.",
+        reply_markup=user_keyboard(),
     )
 
+
+# ================= استقبال طلب التعبئة =================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+
+    user = query.from_user
+    save_user(user)
+
+    if is_blocked(user.id):
+        await query.message.reply_text("حسابك موقوف.")
+        return
+
     data = query.data
 
-    if data == "buy":
-        rows = []
-        for key, item in PACKAGES.items():
-            rows.append([InlineKeyboardButton(
-                f"{item['name']} — {item['price']}",
-                callback_data=f"package:{key}"
-            )])
-        rows.append([InlineKeyboardButton("إلغاء", callback_data="cancel")])
-        await query.message.reply_text(
-            "اختر الباقة المطلوبة:", reply_markup=InlineKeyboardMarkup(rows)
-        )
-
-    elif data == "packages":
-        await query.message.reply_text(packages_text(), reply_markup=main_keyboard())
-
-    elif data == "help":
-        await query.message.reply_text(
-            "طريقة الطلب:\n"
-            "1) اختر الباقة.\n"
-            "2) أرسل معرف الحساب (ID).\n"
-            "3) أرسل صورة إيصال الدفع.\n"
-            "4) ينتظر الطلب مراجعة المشرف.\n\n"
-            "استخدم /cancel لإلغاء الطلب.",
-            reply_markup=main_keyboard()
-        )
-
-    elif data.startswith("package:"):
-        key = data.split(":", 1)[1]
-        if key not in PACKAGES:
-            await query.message.reply_text("هذه الباقة غير متاحة حالياً.")
-            return
-        context.user_data["package_key"] = key
-        context.user_data["state"] = WAIT_ACCOUNT_ID
-        item = PACKAGES[key]
-        await query.message.reply_text(
-            f"اخترت {item['name']} بسعر {item['price']}.\n"
-            "أرسل الآن معرف الحساب (ID) الذي تريد شحنه:"
-        )
-
-    elif data == "cancel":
+    if data == "topup:start":
         context.user_data.clear()
-        await query.message.reply_text("تم إلغاء الطلب.", reply_markup=main_keyboard())
+        context.user_data["state"] = WAIT_ACCOUNT
 
-    elif data.startswith("approve:") or data.startswith("reject:"):
-        if update.effective_user.id != ADMIN_ID:
-            await query.message.reply_text("هذا الخيار مخصص للمشرف فقط.")
-            return
+        await query.message.reply_text(
+            "أرسل الآن ID الحساب الذي تريد تعبئته:"
+        )
 
-        action, order_id_text = data.split(":", 1)
-        try:
-            order_id = int(order_id_text)
-        except ValueError:
-            await query.message.reply_text("رقم الطلب غير صحيح.")
-            return
+    elif data == "topup:number":
+        context.user_data["state"] = WAIT_CARD_NUMBER
 
-        new_status = "approved" if action == "approve" else "rejected"
+        await query.message.reply_text(
+            "أرسل رقم الكارت الآن:"
+        )
+
+    elif data == "topup:photo":
+        context.user_data["state"] = WAIT_CARD_PHOTO
+
+        await query.message.reply_text(
+            "أرسل صورة واضحة للكارت:"
+        )
+
+    elif data == "my:requests":
         with db() as conn:
-            row = conn.execute(
-                "SELECT user_id, status FROM orders WHERE id = ?", (order_id,)
-            ).fetchone()
-            if not row:
-                await query.message.reply_text("لم يتم العثور على الطلب.")
-                return
-            if row["status"] != "pending":
-                await query.message.reply_text("تمت معالجة هذا الطلب سابقاً.")
-                return
-            conn.execute(
-                "UPDATE orders SET status = ? WHERE id = ?",
-                (new_status, order_id)
+            rows = conn.execute("""
+                SELECT id, account_id, status, created_at
+                FROM topups
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT 10
+            """, (user.id,)).fetchall()
+
+        if not rows:
+            await query.message.reply_text(
+                "ليس لديك طلبات سابقة."
+            )
+            return
+
+        lines = ["📋 طلباتك السابقة:\n"]
+
+        for row in rows:
+            status = {
+                "pending": "⏳ قيد المراجعة",
+                "approved": "✅ مقبول",
+                "rejected": "❌ مرفوض",
+            }.get(row["status"], row["status"])
+
+            lines.append(
+                f"الطلب #{row['id']}\n"
+                f"ID الحساب: {row['account_id']}\n"
+                f"الحالة: {status}\n"
             )
 
-        if action == "approve":
-            message = f"✅ تم قبول طلب الشحن رقم #{order_id}. يرجى انتظار تنفيذ الشحن."
-        else:
-            message = f"❌ تم رفض طلب الشحن رقم #{order_id}. إذا كان هناك خطأ، تواصل مع الإدارة."
+        await query.message.reply_text("\n".join(lines))
 
-        try:
-            await context.bot.send_message(chat_id=row["user_id"], text=message)
-        except Exception:
-            logger.exception("Could not notify customer for order %s", order_id)
+    elif data == "admin:stats":
+        if user.id != ADMIN_ID:
+            return
 
-        await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text(f"تم تحديث حالة الطلب #{order_id}.")
+        await show_stats(query.message)
+
+    elif data == "admin:pending":
+        if user.id != ADMIN_ID:
+            return
+
+        await show_pending(query.message)
+
+    elif data.startswith("topup:approve:") or data.startswith("topup:reject:"):
+        if user.id != ADMIN_ID:
+            await query.message.reply_text("هذا الخيار للمدير فقط.")
+            return
+
+        await review_topup(query, context)
 
 
 async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_user(user)
+
+    if is_blocked(user.id):
+        await update.message.reply_text("حسابك موقوف.")
+        return
+
     state = context.user_data.get("state")
-    if state == WAIT_ACCOUNT_ID:
-        account_id = update.message.text.strip()
-        if len(account_id) < 2 or len(account_id) > 80:
-            await update.message.reply_text("المعرف غير واضح. أرسله مرة أخرى (من 2 إلى 80 حرفاً).")
+    text = (update.message.text or "").strip()
+
+    if state == WAIT_ACCOUNT:
+        if len(text) < 2 or len(text) > 100:
+            await update.message.reply_text("ID غير صحيح، أعد إرساله.")
             return
-        context.user_data["account_id"] = account_id
-        context.user_data["state"] = WAIT_RECEIPT
+
+        context.user_data["account_id"] = text
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                "🔢 إرسال رقم الكارت",
+                callback_data="topup:number"
+            )],
+            [InlineKeyboardButton(
+                "📸 إرسال صورة الكارت",
+                callback_data="topup:photo"
+            )],
+        ])
+
         await update.message.reply_text(
-            "تم حفظ معرف الحساب.\n"
-            "أرسل الآن صورة واضحة لإيصال الدفع (صورة فقط)، أو استخدم /cancel للإلغاء."
+            "اختر طريقة إرسال الكارت:",
+            reply_markup=keyboard,
         )
+
+    elif state == WAIT_CARD_NUMBER:
+        if len(text) < 3 or len(text) > 100:
+            await update.message.reply_text(
+                "رقم الكارت غير واضح. أعد إرساله."
+            )
+            return
+
+        await create_topup(
+            update,
+            context,
+            card_number=text,
+            photo_file_id=None,
+        )
+
     else:
         await update.message.reply_text(
-            "اختر أحد الأزرار أو اكتب /start للبدء.",
-            reply_markup=main_keyboard()
+            "اضغط /start للبدء بتعبئة الرصيد."
         )
 
 
 async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("state") != WAIT_RECEIPT:
-        await update.message.reply_text("للبدء بطلب جديد، اكتب /start ثم اختر شراء / شحن.")
-        return
-
-    if ADMIN_ID == 0:
-        await update.message.reply_text("البوت غير مكتمل الإعداد: يجب ضبط ADMIN_ID أولاً.")
-        return
-
-    key = context.user_data.get("package_key")
-    if key not in PACKAGES or not context.user_data.get("account_id"):
-        context.user_data.clear()
-        await update.message.reply_text("انتهت بيانات الطلب. اكتب /start وابدأ من جديد.")
-        return
-
-    item = PACKAGES[key]
-    photo = update.message.photo[-1]
     user = update.effective_user
-    username = f"@{user.username}" if user.username else user.full_name
+    save_user(user)
+
+    if is_blocked(user.id):
+        await update.message.reply_text("حسابك موقوف.")
+        return
+
+    if context.user_data.get("state") != WAIT_CARD_PHOTO:
+        await update.message.reply_text(
+            "لإرسال صورة الكارت، ابدأ أولاً من /start."
+        )
+        return
+
+    photo = update.message.photo[-1]
+
+    await create_topup(
+        update,
+        context,
+        card_number=None,
+        photo_file_id=photo.file_id,
+    )
+
+
+# ================= تسجيل الطلب =================
+
+async def create_topup(
+    update,
+    context,
+    card_number,
+    photo_file_id,
+):
+    user = update.effective_user
+    account_id = context.user_data.get("account_id")
+
+    if not account_id:
+        context.user_data.clear()
+        await update.effective_message.reply_text(
+            "انتهت بيانات الطلب. ابدأ من جديد باستخدام /start."
+        )
+        return
+
+    if card_number:
+        with db() as conn:
+            used = conn.execute("""
+                SELECT id FROM topups
+                WHERE card_number = ?
+                AND status = 'approved'
+                LIMIT 1
+            """, (card_number,)).fetchone()
+
+        if used:
+            context.user_data.clear()
+            await update.effective_message.reply_text(
+                "❌ هذا الرقم مستخدم سابقاً."
+            )
+            return
+
+    username = user.username or user.full_name
 
     with db() as conn:
         cur = conn.execute("""
-            INSERT INTO orders
-            (user_id, username, account_id, package_key, package_name,
-             price, receipt_file_id, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            INSERT INTO topups
+            (user_id, username, account_id, card_number,
+             photo_file_id, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?)
         """, (
-            user.id, username, context.user_data["account_id"], key,
-            item["name"], item["price"], photo.file_id,
-            datetime.now(timezone.utc).isoformat()
+            user.id,
+            username,
+            account_id,
+            card_number,
+            photo_file_id,
+            now(),
         ))
+
         order_id = cur.lastrowid
 
     caption = (
-        f"🆕 طلب شحن جديد #{order_id}\n"
-        f"👤 العميل: {username}\n"
-        f"🆔 معرف الحساب: {context.user_data['account_id']}\n"
-        f"📦 الباقة: {item['name']}\n"
-        f"💰 السعر: {item['price']}\n"
-        f"🕒 الحالة: بانتظار المراجعة"
+        f"🆕 طلب تعبئة رصيد جديد\n\n"
+        f"رقم الطلب: #{order_id}\n"
+        f"اسم المستخدم: {username}\n"
+        f"ID الحساب: {account_id}\n"
+        f"رقم المستخدم: {user.id}\n"
+        f"رقم الكارت: {card_number or 'تم إرسال صورة'}\n"
+        f"التاريخ والوقت: {now()}\n"
+        f"الحالة: قيد المراجعة"
     )
-    admin_keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ قبول الطلب", callback_data=f"approve:{order_id}"),
-        InlineKeyboardButton("❌ رفض الطلب", callback_data=f"reject:{order_id}")
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "✅ قبول",
+            callback_data=f"topup:approve:{order_id}"
+        ),
+        InlineKeyboardButton(
+            "❌ رفض",
+            callback_data=f"topup:reject:{order_id}"
+        ),
     ]])
 
     try:
-        await context.bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=photo.file_id,
-            caption=caption,
-            reply_markup=admin_keyboard
-        )
+        if photo_file_id:
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=photo_file_id,
+                caption=caption,
+                reply_markup=keyboard,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=caption,
+                reply_markup=keyboard,
+            )
+
     except Exception:
-        logger.exception("Failed to send order to admin")
-        await update.message.reply_text(
-            f"تم تسجيل الطلب رقم #{order_id}، لكن تعذر إرسال إشعار للمشرف. "
+        logger.exception("Failed to notify admin")
+
+        await update.effective_message.reply_text(
+            "تم تسجيل الطلب، لكن تعذر إشعار المدير. "
             "يرجى التواصل مع الإدارة."
         )
         context.user_data.clear()
         return
 
-    await update.message.reply_text(
-        f"✅ تم استلام طلبك رقم #{order_id} وإرسال الإيصال للمشرف.\n"
-        "سيتم إشعارك بعد مراجعة الطلب.",
-        reply_markup=main_keyboard()
+    await update.effective_message.reply_text(
+        f"✅ تم استلام طلبك رقم #{order_id}.\n"
+        "سيتم إشعارك بعد مراجعة الإدارة.",
+        reply_markup=user_keyboard(),
     )
+
     context.user_data.clear()
 
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.exception("Unhandled exception:", exc_info=context.error)
+# ================= مراجعة الطلبات =================
+
+async def review_topup(query, context):
+    data = query.data
+    action, order_id_text = data.rsplit(":", 1)
+
+    try:
+        order_id = int(order_id_text)
+    except ValueError:
+        await query.message.reply_text("رقم الطلب غير صحيح.")
+        return
+
+    with db() as conn:
+        row = conn.execute("""
+            SELECT * FROM topups WHERE id = ?
+        """, (order_id,)).fetchone()
+
+        if not row:
+            await query.message.reply_text("الطلب غير موجود.")
+            return
+
+        if row["status"] != "pending":
+            await query.message.reply_text(
+                "تمت معالجة هذا الطلب سابقاً."
+            )
+            return
+
+        if action == "topup:approve":
+            card_number = row["card_number"]
+
+            if card_number:
+                duplicate = conn.execute("""
+                    SELECT id FROM topups
+                    WHERE card_number = ?
+                    AND status = 'approved'
+                    AND id != ?
+                    LIMIT 1
+                """, (card_number, order_id)).fetchone()
+
+                if duplicate:
+                    await query.message.reply_text(
+                        "لا يمكن قبول الطلب: رقم الكارت مستخدم سابقاً."
+                    )
+                    return
+
+            new_status = "approved"
+        else:
+            new_status = "rejected"
+
+        conn.execute("""
+            UPDATE topups
+            SET status = ?, reviewed_at = ?
+            WHERE id = ?
+        """, (new_status, now(), order_id))
+
+    if new_status == "approved":
+        message = (
+            f"✅ تمت الموافقة على طلب تعبئة الرصيد #{order_id}.\n"
+            f"ID الحساب: {row['account_id']}\n"
+            "يرجى انتظار تنفيذ التعبئة."
+        )
+    else:
+        message = (
+            f"❌ تم رفض طلب التعبئة #{order_id}.\n"
+            "للاستفسار يرجى التواصل مع الإدارة."
+        )
+
+    try:
+        await context.bot.send_message(
+            chat_id=row["user_id"],
+            text=message,
+        )
+    except Exception:
+        logger.exception("Could not notify user")
+
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        f"تم تحديث حالة الطلب #{order_id}."
+    )
+
+
+# ================= لوحة تحكم المدير =================
+
+def admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "📊 إحصائيات المستخدمين",
+            callback_data="admin:stats"
+        )],
+        [InlineKeyboardButton(
+            "📥 طلبات التعبئة المعلقة",
+            callback_data="admin:pending"
+        )],
+    ])
+
+
+async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_user(user)
+
+    if user.id != ADMIN_ID:
+        await update.effective_message.reply_text(
+            "هذه اللوحة مخصصة للمدير فقط."
+        )
+        return
+
+    await update.effective_message.reply_text(
+        "لوحة التحكم الإدارية",
+        reply_markup=admin_keyboard(),
+    )
+
+
+async def show_stats(message):
+    current_time = datetime.now(timezone.utc)
+    active_after = (current_time - timedelta(minutes=5)).isoformat()
+
+    with db() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
+
+        active = conn.execute("""
+            SELECT COUNT(*) FROM users
+            WHERE last_seen >= ?
+        """, (active_after,)).fetchone()[0]
+
+        blocked = conn.execute("""
+            SELECT COUNT(*) FROM users
+            WHERE blocked = 1
+        """).fetchone()[0]
+
+        pending = conn.execute("""
+            SELECT COUNT(*) FROM topups
+            WHERE status = 'pending'
+        """).fetchone()[0]
+
+    inactive = max(0, total - active)
+
+    await message.reply_text(
+        "📊 إحصائيات المستخدمين\n\n"
+        f"👥 إجمالي المستخدمين: {total}\n"
+        f"🟢 نشطون خلال آخر 5 دقائق: {active}\n"
+        f"⚪ غير نشطين: {inactive}\n"
+        f"🚫 المستخدمون المحظورون: {blocked}\n\n"
+        f"📥 طلبات التعبئة المعلقة: {pending}",
+        reply_markup=admin_keyboard(),
+    )
+
+
+async def show_pending(message):
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT * FROM topups
+            WHERE status = 'pending'
+            ORDER BY id DESC
+            LIMIT 20
+        """).fetchall()
+
+    if not rows:
+        await message.reply_text("لا توجد طلبات معلقة.")
+        return
+
+    for row in rows:
+        caption = (
+            f"📥 طلب تعبئة #{row['id']}\n"
+            f"المستخدم: {row['username']}\n"
+            f"رقم المستخدم: {row['user_id']}\n"
+            f"ID الحساب: {row['account_id']}\n"
+            f"رقم الكارت: {row['card_number'] or 'صورة كارت'}\n"
+            f"التاريخ: {row['created_at']}"
+        )
+
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "✅ قبول",
+                callback_data=f"topup:approve:{row['id']}"
+            ),
+            InlineKeyboardButton(
+                "❌ رفض",
+                callback_data=f"topup:reject:{row['id']}"
+            ),
+        ]])
+
+        if row["photo_file_id"]:
+            await message.reply_photo(
+                photo=row["photo_file_id"],
+                caption=caption,
+                reply_markup=keyboard,
+            )
+        else:
+            await message.reply_text(
+                caption,
+                reply_markup=keyboard,
+            )
+
+
+# ================= الأخطاء والتشغيل =================
+
+async def error_handler(update, context):
+    logger.exception(
+        "Unhandled exception",
+        exc_info=context.error,
+    )
 
 
 def main():
-    if BOT_TOKEN == "PUT_YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN:
-        raise RuntimeError("ضع توكن البوت في متغير البيئة BOT_TOKEN ولا تضعه داخل الكود المنشور.")
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN غير موجود في متغيرات الاستضافة."
+        )
+
     if ADMIN_ID == 0:
-        raise RuntimeError("اضبط ADMIN_ID على رقم حساب المشرف في تيليجرام.")
+        raise RuntimeError(
+            "يجب ضبط ADMIN_ID في متغيرات الاستضافة."
+        )
 
     init_db()
+
     app = Application.builder().token(BOT_TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin))
     app.add_handler(CommandHandler("cancel", cancel))
+
     app.add_handler(CallbackQueryHandler(buttons))
-    app.add_handler(MessageHandler(filters.PHOTO, receive_photo))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text))
+
+    app.add_handler(
+        MessageHandler(filters.PHOTO, receive_photo)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            receive_text,
+        )
+    )
+
     app.add_error_handler(error_handler)
 
-    logger.info("Bot is running...")
+    logger.info("Top-up bot started successfully.")
+
     app.run_polling()
 
 
