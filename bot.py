@@ -18,6 +18,8 @@ WAIT_ACCOUNT = "wait_account"
 WAIT_CARD_NUMBER = "wait_card_number"
 WAIT_CARD_PHOTO = "wait_card_photo"
 WAIT_USER_ID = "wait_user_id"
+WAIT_MANAGER_ID = "wait_manager_id"
+WAIT_BROADCAST = "wait_broadcast"
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -207,6 +209,7 @@ def admin_keyboard(user_id):
         rows.append([InlineKeyboardButton("📜 سجل العمليات", callback_data="admin:logs")])
     if is_owner(user_id):
         rows.append([InlineKeyboardButton("🛡️ إدارة المشرفين والصلاحيات", callback_data="owner:managers")])
+        rows.append([InlineKeyboardButton("📢 إشعار المستخدمين بالصيانة", callback_data="owner:broadcast")])
     return InlineKeyboardMarkup(rows or [[
         InlineKeyboardButton("لا توجد صلاحيات متاحة", callback_data="noop")
     ]])
@@ -400,6 +403,38 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_user_management(update.effective_message, target_id, user.id)
         return
 
+    if state == WAIT_MANAGER_ID and is_owner(user.id):
+        try:
+            target_id = int(value)
+        except ValueError:
+            await update.message.reply_text("أرسل رقم مستخدم تيليجرام صحيحاً.")
+            return
+        if target_id == ADMIN_ID:
+            await update.message.reply_text("المدير الرئيسي محمي ولا يمكن تعيينه مشرفاً.")
+            return
+        if not get_user(target_id):
+            await update.message.reply_text("يجب أن يفتح المستخدم البوت ويرسل /start أولاً.")
+            return
+        manager_action = context.user_data.get("manager_action", "add")
+        context.user_data.clear()
+        if manager_action == "remove":
+            with db() as conn:
+                conn.execute("DELETE FROM managers WHERE user_id=?", (target_id,))
+                conn.execute("UPDATE users SET role='user' WHERE user_id=?", (target_id,))
+            log_action(user.id, "manager_removed", target_id)
+            await update.message.reply_text("تمت إزالة صلاحيات المشرف.")
+            return
+        await update.message.reply_text(
+            f"اختر صلاحيات المشرف {target_id}:",
+            reply_markup=manager_permissions_keyboard(target_id, get_permissions(target_id)),
+        )
+        return
+
+    if state == WAIT_BROADCAST and is_owner(user.id):
+        context.user_data.clear()
+        await broadcast_maintenance(update, context, value)
+        return
+
     await update.message.reply_text("اضغط /start للبدء أو /cancel لإلغاء العملية.")
 
 
@@ -546,26 +581,64 @@ async def show_logs(message):
     await message.reply_text("\n".join(lines))
 
 
+def manager_permissions_keyboard(target_id, selected=None):
+    selected = selected or set()
+    rows = []
+    for key, label in PERMISSIONS.items():
+        mark = "✅" if key in selected else "⬜"
+        rows.append([InlineKeyboardButton(
+            f"{mark} {label}", callback_data=f"owner:perm:{target_id}:{key}"
+        )])
+    rows.append([InlineKeyboardButton("💾 حفظ الصلاحيات", callback_data=f"owner:save:{target_id}")])
+    rows.append([InlineKeyboardButton("🗑️ إزالة المشرف", callback_data=f"owner:remove:{target_id}")])
+    rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="owner:managers")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def show_managers(message):
     with db() as conn:
         rows = conn.execute(
             "SELECT user_id, permissions FROM managers ORDER BY user_id"
         ).fetchall()
-    lines = ["🛡️ إدارة المشرفين والصلاحيات\n"]
-    if not rows:
-        lines.append("لا يوجد مشرفون معينون.")
-    else:
+    lines = ["🛡️ إدارة المشرفين والصلاحيات"]
+    if rows:
         for row in rows:
-            lines.append(
-                f"المشرف: {row['user_id']} | "
-                f"الصلاحيات: {row['permissions'] or 'بدون صلاحيات'}"
-            )
-    lines.append(
-        "\nلإضافة أو تعديل مشرف (في رسالة واحدة):\n"
-        "/setmanager USER_ID stats,pending,users,block,freeze,logs\n"
-        "لإزالة صلاحياته:\n/setmanager USER_ID"
+            names = [PERMISSIONS.get(p, p) for p in row["permissions"].split(",") if p]
+            lines.append(f"\nالمشرف: {row['user_id']}\nالصلاحيات: {', '.join(names) or 'بدون صلاحيات'}")
+    else:
+        lines.append("\nلا يوجد مشرفون معينون حالياً.")
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ تعيين مشرف ومنحه صلاحيات", callback_data="owner:manager:add")],
+        [InlineKeyboardButton("✏️ تعديل صلاحيات مشرف", callback_data="owner:manager:edit")],
+        [InlineKeyboardButton("🗑️ إزالة مشرف", callback_data="owner:manager:remove")],
+        [InlineKeyboardButton("⬅️ لوحة التحكم", callback_data="admin:home")],
+    ])
+    await message.reply_text("\n".join(lines), reply_markup=keyboard)
+
+
+async def broadcast_maintenance(update, context, message_text):
+    if not is_owner(update.effective_user.id):
+        await update.effective_message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+        return
+    if not message_text.strip():
+        await update.effective_message.reply_text("اكتب نص إشعار الصيانة.")
+        return
+    with db() as conn:
+        rows = conn.execute("SELECT user_id FROM users WHERE user_id != ?", (ADMIN_ID,)).fetchall()
+    sent = 0
+    failed = 0
+    notice = "🛠️ إشعار صيانة من الإدارة\n\n" + message_text.strip()
+    for row in rows:
+        try:
+            await context.bot.send_message(chat_id=row["user_id"], text=notice)
+            sent += 1
+        except Exception:
+            failed += 1
+            logger.info("تعذر إرسال إشعار الصيانة إلى %s", row["user_id"])
+    log_action(ADMIN_ID, "maintenance_broadcast", None, message_text.strip()[:500])
+    await update.effective_message.reply_text(
+        f"انتهى إرسال إشعار الصيانة.\n✅ تم الإرسال: {sent}\n⚠️ تعذر الإرسال: {failed}"
     )
-    await message.reply_text("\n".join(lines))
 
 
 # ================= MANAGER COMMAND =================
@@ -828,6 +901,86 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
             return
         await show_managers(query.message)
+        return
+
+    if data == "owner:manager:add" or data == "owner:manager:edit" or data == "owner:manager:remove":
+        if not is_owner(user.id):
+            await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+            return
+        context.user_data.clear()
+        context.user_data["manager_action"] = data.rsplit(":", 1)[1]
+        context.user_data["state"] = WAIT_MANAGER_ID
+        await query.message.reply_text("أرسل الآن رقم المستخدم (Telegram ID) الذي تريد تعيينه أو تعديله أو إزالته:")
+        return
+
+    if data.startswith("owner:perm:"):
+        if not is_owner(user.id):
+            await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+            return
+        try:
+            _, _, target_text, permission = data.split(":", 3)
+            target_id = int(target_text)
+        except ValueError:
+            await query.message.reply_text("بيانات الصلاحية غير صحيحة.")
+            return
+        if permission not in PERMISSIONS or target_id == ADMIN_ID:
+            await query.message.reply_text("لا يمكن تعديل هذه الصلاحية.")
+            return
+        selected = set(context.user_data.get("manager_permissions", {}).get(str(target_id), get_permissions(target_id)))
+        if permission in selected:
+            selected.remove(permission)
+        else:
+            selected.add(permission)
+        all_selected = context.user_data.setdefault("manager_permissions", {})
+        all_selected[str(target_id)] = sorted(selected)
+        await query.edit_message_reply_markup(reply_markup=manager_permissions_keyboard(target_id, selected))
+        return
+
+    if data.startswith("owner:save:"):
+        if not is_owner(user.id):
+            await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+            return
+        target_id = int(data.rsplit(":", 1)[1])
+        if target_id == ADMIN_ID or not get_user(target_id):
+            await query.message.reply_text("المستخدم غير صالح.")
+            return
+        selected = context.user_data.get("manager_permissions", {}).get(str(target_id), list(get_permissions(target_id)))
+        with db() as conn:
+            if selected:
+                conn.execute("INSERT INTO managers(user_id, permissions) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET permissions=excluded.permissions", (target_id, ",".join(sorted(selected))))
+                conn.execute("UPDATE users SET role='manager' WHERE user_id=?", (target_id,))
+            else:
+                conn.execute("DELETE FROM managers WHERE user_id=?", (target_id,))
+                conn.execute("UPDATE users SET role='user' WHERE user_id=?", (target_id,))
+        log_action(user.id, "manager_permissions_saved", target_id, ",".join(sorted(selected)))
+        context.user_data.pop("manager_permissions", None)
+        await query.message.reply_text("✅ تم حفظ صلاحيات المشرف.")
+        await show_managers(query.message)
+        return
+
+    if data.startswith("owner:remove:"):
+        if not is_owner(user.id):
+            await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+            return
+        target_id = int(data.rsplit(":", 1)[1])
+        if target_id == ADMIN_ID:
+            await query.message.reply_text("المدير الرئيسي محمي.")
+            return
+        with db() as conn:
+            conn.execute("DELETE FROM managers WHERE user_id=?", (target_id,))
+            conn.execute("UPDATE users SET role='user' WHERE user_id=?", (target_id,))
+        log_action(user.id, "manager_removed", target_id)
+        await query.message.reply_text("تمت إزالة صلاحيات المشرف.")
+        await show_managers(query.message)
+        return
+
+    if data == "owner:broadcast":
+        if not is_owner(user.id):
+            await query.message.reply_text("هذه الوظيفة للمدير الرئيسي فقط.")
+            return
+        context.user_data.clear()
+        context.user_data["state"] = WAIT_BROADCAST
+        await query.message.reply_text("أرسل نص إشعار الصيانة الذي تريد إرساله لجميع المستخدمين. أرسل /cancel للإلغاء.")
         return
 
     if data.startswith("user:open:"):
