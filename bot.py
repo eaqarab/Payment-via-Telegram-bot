@@ -1105,3 +1105,44 @@ def main():
 
 if __name__ == "__main__":
     main()
+# ================= TAKA LIVE INTEGRATION =================
+
+import os
+import sqlite3
+import logging
+
+TAKA_API_URL = os.getenv("TAKA_API_URL", "").strip()
+TAKA_API_KEY = os.getenv("TAKA_API_KEY", "").strip()
+
+
+def init_taka_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS taka_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                taka_id TEXT NOT NULL,
+                coins INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                transaction_id TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+
+async def execute_taka_recharge(taka_id, coins, order_id):
+    """
+    لا ينفذ التحويل حتى يتم توفير API حقيقي
+    من Taka Live وتحديد طريقة المصادقة والطلب.
+    """
+
+    if not TAKA_API_URL or not TAKA_API_KEY:
+        raise RuntimeError(
+            "بيانات ربط Taka Live غير متوفرة."
+        )
+
+    # هنا يوضع طلب API الرسمي بعد استلام توثيقه.
+    raise RuntimeError(
+        "لم يتم إعداد واجهة التحويل الرسمية بعد."
+    )
