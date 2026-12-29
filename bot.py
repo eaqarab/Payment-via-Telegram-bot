@@ -1,14 +1,13 @@
-
 import os
-import re
-import json
-import uuid
 import sqlite3
 import logging
 from datetime import datetime, timezone
 
-import httpx
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -18,56 +17,36 @@ from telegram.ext import (
     filters,
 )
 
-# =====================================================
-# SETTINGS
-# =====================================================
+# ================== الإعدادات ==================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
 DB_PATH = os.getenv("DB_PATH", "orders.db")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
-H2H_API_KEY = os.getenv("H2H_API_KEY", "").strip()
-H2H_BASE_URL = os.getenv(
-    "H2H_BASE_URL",
-    "https://h2hgameon.com/api/v1"
-).rstrip("/")
-
-H2H_GAME_CODE = os.getenv("H2H_GAME_CODE", "").strip()
-TAKA_PRODUCT_KEYWORD = os.getenv(
-    "TAKA_PRODUCT_KEYWORD", "taka"
-).strip().lower()
-
-# Manual packages
-PACKAGES = {
-    "p1": {"name": "الباقة الصغيرة", "price": "5,000 دينار"},
-    "p2": {"name": "الباقة المتوسطة", "price": "10,000 دينار"},
-    "p3": {"name": "الباقة الكبيرة", "price": "20,000 دينار"},
+# أسعار تجريبية بالدينار العراقي — عدّلها قبل التشغيل
+ASIA_PACKAGES = {
+    "a1": {"name": "آسيا سيل 5 آلاف", "price": 5000},
+    "a2": {"name": "آسيا سيل 10 آلاف", "price": 10000},
+    "a3": {"name": "آسيا سيل 20 ألف", "price": 20000},
 }
 
-# User states
-WAIT_ACCOUNT_ID = "wait_account_id"
-WAIT_RECEIPT = "wait_receipt"
-WAIT_TAKA_ID = "wait_taka_id"
-WAIT_TAKA_RECEIPT = "wait_taka_receipt"
-TAKA_CHOOSE_PRODUCT = "taka_choose_product"
+# لا يتم تفعيل شحن Taka تلقائياً قبل إعداد API موثّق
+TAKA_API_ENABLED = False
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
-
 logger = logging.getLogger(__name__)
 
+WAIT_ASIA_DETAILS = "wait_asia_details"
+WAIT_ASIA_RECEIPT = "wait_asia_receipt"
 
-# =====================================================
-# DATABASE
-# =====================================================
 
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
-
+# ================== قاعدة البيانات ==================
 
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -78,1194 +57,562 @@ def db():
 def init_db():
     with db() as conn:
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                balance INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 username TEXT,
-                account_id TEXT NOT NULL,
+                service TEXT NOT NULL,
+                account_details TEXT NOT NULL,
                 package_key TEXT NOT NULL,
                 package_name TEXT NOT NULL,
-                price TEXT NOT NULL,
-                receipt_file_id TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                receipt_file_id TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL,
-                reviewed_at TEXT
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS taka_orders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                username TEXT,
-                account_id TEXT NOT NULL,
-                player_name TEXT NOT NULL,
-                product_code TEXT NOT NULL,
-                product_name TEXT NOT NULL,
-                price_idr INTEGER NOT NULL,
-                max_price_idr INTEGER NOT NULL,
-                receipt_file_id TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                h2h_reference TEXT NOT NULL UNIQUE,
-                h2h_order_id TEXT,
-                h2h_status TEXT,
-                h2h_response TEXT,
-                created_at TEXT NOT NULL,
-                reviewed_at TEXT
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS user_blocks (
-                user_id INTEGER PRIMARY KEY,
-                blocked_at TEXT NOT NULL
+                created_at TEXT NOT NULL
             )
         """)
 
 
-def is_blocked(user_id):
+def register_user(user):
     with db() as conn:
-        return conn.execute(
-            "SELECT 1 FROM user_blocks WHERE user_id=?",
-            (user_id,)
-        ).fetchone() is not None
+        conn.execute("""
+            INSERT OR IGNORE INTO users
+            (user_id, username, balance, created_at)
+            VALUES (?, ?, 0, ?)
+        """, (
+            user.id,
+            user.username or user.full_name,
+            datetime.now(timezone.utc).isoformat(),
+        ))
+        conn.execute(
+            "UPDATE users SET username=? WHERE user_id=?",
+            (user.username or user.full_name, user.id),
+        )
 
 
-# =====================================================
-# KEYBOARDS
-# =====================================================
+def get_balance(user_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT balance FROM users WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        return row["balance"] if row else 0
+
+
+def add_balance(user_id, amount):
+    with db() as conn:
+        conn.execute("""
+            INSERT OR IGNORE INTO users
+            (user_id, username, balance, created_at)
+            VALUES (?, ?, 0, ?)
+        """, (
+            user_id,
+            str(user_id),
+            datetime.now(timezone.utc).isoformat(),
+        ))
+        conn.execute(
+            "UPDATE users SET balance=balance+? WHERE user_id=?",
+            (amount, user_id),
+        )
+
+
+# ================== القوائم ==================
 
 def main_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🎮 شحن Taka Live عبر المورد",
-            callback_data="taka_start"
-        )],
-        [InlineKeyboardButton(
-            "🛒 طلب شحن يدوي / بطاقة آسيا",
-            callback_data="buy"
-        )],
-        [InlineKeyboardButton(
-            "📦 الباقات والأسعار اليدوية",
-            callback_data="packages"
-        )],
-        [InlineKeyboardButton(
-            "ℹ️ التعليمات",
-            callback_data="help"
-        )],
+        [InlineKeyboardButton("📱 شحن آسيا سيل", callback_data="asia")],
+        [InlineKeyboardButton("🎮 شحن Taka Live", callback_data="taka")],
+        [InlineKeyboardButton("💰 رصيدي", callback_data="balance")],
+        [InlineKeyboardButton("📋 طلباتي", callback_data="myorders")],
+        [InlineKeyboardButton("ℹ️ التعليمات", callback_data="help")],
     ])
 
 
-def admin_keyboard(kind, order_id):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "✅ موافقة",
-            callback_data=f"approve_{kind}:{order_id}"
-        ),
-        InlineKeyboardButton(
-            "❌ رفض",
-            callback_data=f"reject_{kind}:{order_id}"
-        ),
-    ]])
+def asia_keyboard():
+    rows = []
+    for key, item in ASIA_PACKAGES.items():
+        rows.append([
+            InlineKeyboardButton(
+                f"{item['name']} — {item['price']:,} د.ع",
+                callback_data=f"asia_package:{key}",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton("رجوع", callback_data="home")
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
-def packages_text():
-    lines = ["📦 الباقات اليدوية المتاحة:"]
-    for item in PACKAGES.values():
-        lines.append(f"• {item['name']} — {item['price']}")
-    return "\n".join(lines)
-
-
-# =====================================================
-# H2H API
-# =====================================================
-
-async def h2h_request(method, path, payload=None, params=None):
-    if not H2H_API_KEY:
-        raise RuntimeError("H2H_API_KEY غير مضبوط.")
-
-    headers = {
-        "Authorization": f"Bearer {H2H_API_KEY}",
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-
-    async with httpx.AsyncClient(timeout=25) as client:
-        response = await client.request(
-            method,
-            f"{H2H_BASE_URL}{path}",
-            headers=headers,
-            json=payload,
-            params=params,
-        )
-
-    try:
-        data = response.json()
-    except Exception:
-        data = {"raw": response.text[:1000]}
-
-    if response.status_code >= 400:
-        error = data.get("error", {}) if isinstance(data, dict) else {}
-        message = (
-            error.get("message")
-            or error.get("code")
-            or str(data)
-        )
-        raise RuntimeError(
-            f"H2H HTTP {response.status_code}: {message}"
-        )
-
-    if not isinstance(data, dict):
-        raise RuntimeError("استجابة H2H غير مفهومة.")
-
-    return data
-
-
-async def get_taka_game():
-    data = await h2h_request("GET", "/lookups/games")
-    games = data.get("data", [])
-
-    if not isinstance(games, list):
-        raise RuntimeError("قائمة الألعاب من المورد غير صحيحة.")
-
-    if H2H_GAME_CODE:
-        for game in games:
-            if (
-                game.get("code") == H2H_GAME_CODE
-                and game.get("available", True)
-            ):
-                return game
-
-        raise RuntimeError(
-            "رمز H2H_GAME_CODE غير موجود أو غير متاح."
-        )
-
-    matches = []
-
-    for game in games:
-        text = (
-            f"{game.get('code', '')} "
-            f"{game.get('name', '')}"
-        ).lower()
-
-        if "taka" in text and game.get("available", True):
-            matches.append(game)
-
-    if len(matches) == 1:
-        return matches[0]
-
-    if not matches:
-        raise RuntimeError(
-            "المورد لا يعرض Taka Live ضمن الألعاب المتاحة."
-        )
-
-    raise RuntimeError(
-        "وجد أكثر من خيار Taka. يجب ضبط H2H_GAME_CODE."
-    )
-
-
-async def lookup_taka_player(account_id):
-    game = await get_taka_game()
-
-    if game.get("needs_zone"):
-        raise RuntimeError(
-            "المورد يطلب Zone أو Server لهذا الحساب. "
-            "يجب إضافة المنطقة الصحيحة قبل متابعة الطلب."
-        )
-
-    payload = {
-        "game": game["code"],
-        "id": account_id,
-        "zone": None,
-    }
-
-    data = await h2h_request(
-        "POST",
-        "/lookups/player",
-        payload=payload
-    )
-
-    player_name = str(data.get("name") or "").strip()
-
-    if not player_name:
-        raise RuntimeError(
-            "المورد لم يرجع اسم اللاعب. لم يتم اعتماد التحقق."
-        )
-
-    return game, player_name
-
-
-async def get_taka_products():
-    data = await h2h_request("GET", "/catalog/products")
-    products = data.get("data", [])
-
-    if not isinstance(products, list):
-        raise RuntimeError("كتالوج المورد غير مفهوم.")
-
-    selected = []
-
-    for product in products:
-        brand = product.get("brand") or {}
-
-        if not isinstance(brand, dict):
-            brand = {}
-
-        brand_text = (
-            f"{brand.get('name', '')} "
-            f"{brand.get('slug', '')}"
-        ).lower()
-
-        product_text = str(
-            product.get("name", "")
-        ).lower()
-
-        try:
-            price = int(product.get("price", 0) or 0)
-        except (ValueError, TypeError):
-            continue
-
-        matches = (
-            TAKA_PRODUCT_KEYWORD in brand_text
-            or TAKA_PRODUCT_KEYWORD in product_text
-        )
-
-        if (
-            matches
-            and product.get("available", True)
-            and price > 0
-            and product.get("code")
-        ):
-            selected.append(product)
-
-    return selected
-
-
-# =====================================================
-# START AND CANCEL
-# =====================================================
+# ================== أوامر المستخدم ==================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
+    register_user(update.effective_user)
 
-    user = update.effective_user
-
-    if is_blocked(user.id):
-        await update.effective_message.reply_text(
-            "تم إيقاف استخدامك للبوت. تواصل مع الإدارة."
-        )
-        return
-
-    await update.effective_message.reply_text(
-        "أهلاً بك في بوت الشحن 🤖\nاختر الخدمة المطلوبة:",
+    await update.message.reply_text(
+        "أهلاً بك في بوت الشحن 🤖\n\n"
+        "اختر الخدمة المطلوبة من القائمة:",
         reply_markup=main_keyboard(),
+    )
+
+
+async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    register_user(update.effective_user)
+    balance = get_balance(update.effective_user.id)
+
+    await update.message.reply_text(
+        f"💰 رصيد محفظتك: {balance:,} دينار عراقي"
     )
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-
-    await update.effective_message.reply_text(
-        "تم إلغاء العملية. يمكنك البدء من جديد عبر /start.",
+    await update.message.reply_text(
+        "تم إلغاء العملية.",
         reply_markup=main_keyboard(),
     )
 
 
-# =====================================================
-# ADMIN COMMANDS
-# =====================================================
-
-def is_admin(user_id):
-    return user_id == ADMIN_ID or (
-        OWNER_ID != 0 and user_id == OWNER_ID
-    )
-
-
-async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.effective_message.reply_text(
-            "هذا الأمر للمشرف فقط."
-        )
-        return
-
-    with db() as conn:
-        pending_manual = conn.execute(
-            "SELECT COUNT(*) n FROM orders WHERE status='pending'"
-        ).fetchone()["n"]
-
-        pending_taka = conn.execute(
-            "SELECT COUNT(*) n FROM taka_orders WHERE status='pending'"
-        ).fetchone()["n"]
-
-        total_manual = conn.execute(
-            "SELECT COUNT(*) n FROM orders"
-        ).fetchone()["n"]
-
-        total_taka = conn.execute(
-            "SELECT COUNT(*) n FROM taka_orders"
-        ).fetchone()["n"]
-
-    await update.effective_message.reply_text(
-        "📊 لوحة المشرف\n\n"
-        f"طلبات الشحن اليدوي المعلقة: {pending_manual}\n"
-        f"طلبات Taka المعلقة: {pending_taka}\n"
-        f"إجمالي الطلبات اليدوية: {total_manual}\n"
-        f"إجمالي طلبات Taka: {total_taka}\n\n"
-        "أوامر الإدارة:\n"
-        "/block USER_ID\n"
-        "/unblock USER_ID\n"
-        "/taka_status ORDER_ID"
-    )
-
-
-async def block_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    if not context.args or not context.args[0].isdigit():
-        await update.effective_message.reply_text(
-            "استخدم: /block USER_ID"
-        )
-        return
-
-    uid = int(context.args[0])
-
-    with db() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO user_blocks(user_id, blocked_at)
-            VALUES (?,?)
-            """,
-            (uid, now_iso()),
-        )
-
-    await update.effective_message.reply_text(
-        f"تم حظر المستخدم {uid}."
-    )
-
-
-async def unblock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    if not context.args or not context.args[0].isdigit():
-        await update.effective_message.reply_text(
-            "استخدم: /unblock USER_ID"
-        )
-        return
-
-    uid = int(context.args[0])
-
-    with db() as conn:
-        conn.execute(
-            "DELETE FROM user_blocks WHERE user_id=?",
-            (uid,)
-        )
-
-    await update.effective_message.reply_text(
-        f"تم فك حظر المستخدم {uid}."
-    )
-
-
-async def taka_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    if not context.args or not context.args[0].isdigit():
-        await update.effective_message.reply_text(
-            "استخدم: /taka_status ORDER_ID"
-        )
-        return
-
-    local_id = int(context.args[0])
-
-    with db() as conn:
-        row = conn.execute(
-            "SELECT * FROM taka_orders WHERE id=?",
-            (local_id,)
-        ).fetchone()
-
-    if not row or not row["h2h_order_id"]:
-        await update.effective_message.reply_text(
-            "لا يوجد رقم طلب لدى المورد لهذا الطلب."
-        )
-        return
-
-    try:
-        data = await h2h_request(
-            "GET",
-            f"/orders/{row['h2h_order_id']}"
-        )
-
-        status = data.get("status", "unknown")
-
-        with db() as conn:
-            conn.execute(
-                """
-                UPDATE taka_orders
-                SET h2h_status=?, h2h_response=?
-                WHERE id=?
-                """,
-                (
-                    status,
-                    json.dumps(data, ensure_ascii=False),
-                    local_id,
-                ),
-            )
-
-            if status in ("succeeded", "failed"):
-                conn.execute(
-                    "UPDATE taka_orders SET status=? WHERE id=?",
-                    (status, local_id),
-                )
-
-        await update.effective_message.reply_text(
-            f"طلب Taka #{local_id}\n"
-            f"حالة المورد: {status}\n"
-            f"رقم المورد: {row['h2h_order_id']}"
-        )
-
-        if status in ("succeeded", "failed"):
-            message = (
-                "✅ اكتمل شحن Taka Live بنجاح."
-                if status == "succeeded"
-                else "❌ فشل تنفيذ شحن Taka Live."
-            )
-
-            await context.bot.send_message(
-                row["user_id"],
-                f"{message}\nطلبك المحلي: #{local_id}"
-            )
-
-    except Exception:
-        logger.exception("H2H status check failed")
-
-        await update.effective_message.reply_text(
-            "تعذر تحديث حالة الطلب. راجع سجلات الاستضافة."
-        )
-
-
-# =====================================================
-# BUTTON HANDLER
-# =====================================================
+# ================== استقبال الأزرار ==================
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
+    user = update.effective_user
+    register_user(user)
     data = query.data
-    uid = update.effective_user.id
 
-    if is_blocked(uid) and not is_admin(uid):
+    if data == "home":
+        context.user_data.clear()
         await query.message.reply_text(
-            "تم إيقاف استخدامك للبوت."
+            "القائمة الرئيسية:",
+            reply_markup=main_keyboard(),
         )
         return
 
-    if data == "buy":
-        rows = []
-
-        for key, item in PACKAGES.items():
-            rows.append([
-                InlineKeyboardButton(
-                    f"{item['name']} — {item['price']}",
-                    callback_data=f"package:{key}",
-                )
-            ])
-
-        rows.append([
-            InlineKeyboardButton("إلغاء", callback_data="cancel")
-        ])
-
+    if data == "asia":
+        context.user_data.clear()
         await query.message.reply_text(
-            "اختر الباقة اليدوية:",
-            reply_markup=InlineKeyboardMarkup(rows),
+            "اختر باقة آسيا سيل:",
+            reply_markup=asia_keyboard(),
         )
+        return
 
-    elif data == "packages":
+    if data == "taka":
         await query.message.reply_text(
-            packages_text(),
-            reply_markup=main_keyboard(),
+            "🎮 شحن Taka Live\n\n"
+            "خدمة الشحن التلقائي غير مفعّلة حالياً.\n"
+            "نحتاج إعداد API موثّق يدعم التحقق من UID "
+            "وإرسال طلب الشحن ومتابعة حالته.\n"
+            "لن يتم خصم أي مبلغ من محفظتك."
         )
+        return
 
-    elif data == "help":
+    if data == "balance":
         await query.message.reply_text(
-            "طريقة الشحن اليدوي:\n"
+            f"💰 رصيدك الحالي: {get_balance(user.id):,} دينار"
+        )
+        return
+
+    if data == "help":
+        await query.message.reply_text(
+            "📌 طريقة شحن آسيا سيل:\n"
             "1- اختر الباقة.\n"
-            "2- أرسل ID الحساب.\n"
-            "3- أرسل صورة إيصال الدفع.\n"
-            "4- انتظر مراجعة الإدارة.\n\n"
-            "Taka Live:\n"
-            "يتم التحقق من الحساب لدى المورد أولاً، "
-            "ثم اختيار الباقة وإرسال الإيصال.\n"
-            "لا ينفذ الشحن قبل موافقة المشرف.\n\n"
-            "استخدم /cancel للإلغاء.",
-            reply_markup=main_keyboard(),
+            "2- اكتب رقم البطاقة أو تفاصيل الطلب.\n"
+            "3- أرسل صورة الإيصال.\n"
+            "4- يُرسل الطلب إلى المشرف للمراجعة.\n"
+            "5- عند القبول أو الرفض يصلك إشعار.\n\n"
+            "لإلغاء العملية استخدم /cancel."
         )
+        return
 
-    elif data == "taka_start":
-        if not H2H_API_KEY:
-            await query.message.reply_text(
-                "خدمة Taka Live غير مفعلة حالياً."
-            )
+    if data == "myorders":
+        with db() as conn:
+            rows = conn.execute("""
+                SELECT id, service, package_name, price, status, created_at
+                FROM orders
+                WHERE user_id=?
+                ORDER BY id DESC LIMIT 10
+            """, (user.id,)).fetchall()
+
+        if not rows:
+            await query.message.reply_text("ليس لديك طلبات حتى الآن.")
             return
 
-        context.user_data.clear()
-        context.user_data["state"] = WAIT_TAKA_ID
+        lines = ["📋 آخر طلباتك:"]
+        for row in rows:
+            lines.append(
+                f"#{row['id']} | {row['service']} | "
+                f"{row['package_name']} | {row['price']:,} د.ع | "
+                f"{row['status']}"
+            )
 
-        await query.message.reply_text(
-            "🎮 شحن Taka Live\n"
-            "أرسل ID حسابك فقط للتحقق منه لدى المورد."
-        )
+        await query.message.reply_text("\n".join(lines))
+        return
 
-    elif data.startswith("package:"):
+    if data.startswith("asia_package:"):
         key = data.split(":", 1)[1]
 
-        if key not in PACKAGES:
-            await query.message.reply_text(
-                "هذه الباقة غير متاحة."
-            )
+        if key not in ASIA_PACKAGES:
+            await query.message.reply_text("الباقة غير متاحة.")
             return
 
-        context.user_data["package_key"] = key
-        context.user_data["state"] = WAIT_ACCOUNT_ID
-
-        item = PACKAGES[key]
-
-        await query.message.reply_text(
-            f"اخترت {item['name']} بسعر {item['price']}.\n"
-            "أرسل الآن معرف الحساب ID."
-        )
-
-    elif data.startswith("taka_product:"):
-        if context.user_data.get("state") != TAKA_CHOOSE_PRODUCT:
-            await query.message.reply_text(
-                "انتهت جلسة الطلب. اكتب /start."
-            )
-            return
-
-        product_code = data.split(":", 1)[1]
-
-        products = context.user_data.get("taka_products", [])
-
-        product = next(
-            (
-                p for p in products
-                if str(p.get("code")) == product_code
-            ),
-            None,
-        )
-
-        if not product:
-            await query.message.reply_text(
-                "انتهت صلاحية قائمة الباقات. ابدأ من جديد."
-            )
-            return
-
-        context.user_data["taka_product"] = product
-        context.user_data["state"] = WAIT_TAKA_RECEIPT
-
-        price = int(product.get("price", 0))
-
-        context.user_data["taka_price_idr"] = price
-
-        await query.message.reply_text(
-            f"الباقة: {product.get('name')}\n"
-            f"سعر المورد الحالي: {price:,} IDR\n\n"
-            "أرسل صورة إيصال الدفع.\n"
-            "لن يتم إرسال طلب الشحن للمورد إلا بعد موافقة المشرف."
-        )
-
-    elif data == "cancel":
+        item = ASIA_PACKAGES[key]
         context.user_data.clear()
+        context.user_data["state"] = WAIT_ASIA_DETAILS
+        context.user_data["package_key"] = key
 
         await query.message.reply_text(
-            "تم إلغاء الطلب.",
-            reply_markup=main_keyboard(),
-        )
-
-    elif data.startswith("approve_manual:") or data.startswith("reject_manual:"):
-        if not is_admin(uid):
-            await query.message.reply_text(
-                "هذا الخيار للمشرف فقط."
-            )
-            return
-
-        action, raw_id = data.split(":", 1)
-
-        await process_manual_review(
-            update, context, action, int(raw_id)
-        )
-
-    elif data.startswith("approve_taka:") or data.startswith("reject_taka:"):
-        if not is_admin(uid):
-            await query.message.reply_text(
-                "هذا الخيار للمشرف فقط."
-            )
-            return
-
-        action, raw_id = data.split(":", 1)
-
-        await process_taka_review(
-            update, context, action, int(raw_id)
-        )
-
-
-# =====================================================
-# MANUAL ORDER REVIEW
-# =====================================================
-
-async def process_manual_review(update, context, action, order_id):
-    new_status = (
-        "approved"
-        if action == "approve_manual"
-        else "rejected"
-    )
-
-    with db() as conn:
-        row = conn.execute(
-            "SELECT user_id,status FROM orders WHERE id=?",
-            (order_id,)
-        ).fetchone()
-
-        if not row:
-            await update.callback_query.message.reply_text(
-                "لم يتم العثور على الطلب."
-            )
-            return
-
-        if row["status"] != "pending":
-            await update.callback_query.message.reply_text(
-                "تمت معالجة الطلب سابقاً."
-            )
-            return
-
-        conn.execute(
-            """
-            UPDATE orders
-            SET status=?, reviewed_at=?
-            WHERE id=? AND status='pending'
-            """,
-            (new_status, now_iso(), order_id),
-        )
-
-    message = (
-        f"✅ تمت الموافقة على طلب الشحن اليدوي #{order_id}."
-        if new_status == "approved"
-        else f"❌ تم رفض طلب الشحن اليدوي #{order_id}."
-    )
-
-    try:
-        await context.bot.send_message(
-            row["user_id"],
-            message + " يرجى التواصل مع الإدارة عند الحاجة."
-        )
-    except Exception:
-        logger.exception("Could not notify manual order user")
-
-    await update.callback_query.edit_message_reply_markup(
-        reply_markup=None
-    )
-
-    await update.callback_query.message.reply_text(
-        f"تم تحديث الطلب اليدوي #{order_id}."
-    )
-
-
-# =====================================================
-# TAKA ORDER REVIEW
-# =====================================================
-
-async def process_taka_review(update, context, action, order_id):
-
-    if action == "reject_taka":
-        with db() as conn:
-            row = conn.execute(
-                """
-                SELECT user_id,status FROM taka_orders
-                WHERE id=?
-                """,
-                (order_id,)
-            ).fetchone()
-
-            if not row or row["status"] != "pending":
-                await update.callback_query.message.reply_text(
-                    "الطلب غير موجود أو تمت معالجته."
-                )
-                return
-
-            conn.execute(
-                """
-                UPDATE taka_orders
-                SET status='rejected', reviewed_at=?
-                WHERE id=? AND status='pending'
-                """,
-                (now_iso(), order_id),
-            )
-
-        await context.bot.send_message(
-            row["user_id"],
-            f"❌ تم رفض طلب Taka Live #{order_id}. "
-            "تواصل مع الإدارة."
-        )
-
-        await update.callback_query.edit_message_reply_markup(
-            reply_markup=None
-        )
-
-        await update.callback_query.message.reply_text(
-            f"تم رفض طلب Taka #{order_id}."
+            f"اخترت: {item['name']}\n"
+            f"السعر: {item['price']:,} دينار\n\n"
+            "أرسل الآن رقم البطاقة أو تفاصيل طلب آسيا سيل:"
         )
         return
 
-    # Claim the order before submitting it.
-    with db() as conn:
-        cur = conn.execute(
-            """
-            UPDATE taka_orders
-            SET status='submitting', reviewed_at=?
-            WHERE id=? AND status='pending'
-            """,
-            (now_iso(), order_id),
-        )
-
-        if cur.rowcount != 1:
-            await update.callback_query.message.reply_text(
-                "الطلب غير موجود أو تمت معالجته سابقاً."
-            )
+    # أزرار المشرف
+    if data.startswith("approve:") or data.startswith("reject:"):
+        if user.id != ADMIN_ID:
+            await query.message.reply_text("هذا الخيار للمشرف فقط.")
             return
 
-        row = conn.execute(
-            "SELECT * FROM taka_orders WHERE id=?",
-            (order_id,)
-        ).fetchone()
-
-    reference = row["h2h_reference"]
-
-    payload = {
-        "product": row["product_code"],
-        "target": {
-            "id": row["account_id"]
-        },
-        "reference": reference,
-        "max_price": int(row["max_price_idr"]),
-    }
-
-    try:
-        result = await h2h_request(
-            "POST",
-            "/orders",
-            payload=payload
-        )
-
-        h2h_id = result.get("id")
-        h2h_status = result.get("status", "queued")
-
-        if not h2h_id:
-            raise RuntimeError(
-                "لم يرجع المورد رقم الطلب. يجب فحص المرجع قبل أي إعادة إرسال."
-            )
-
-        with db() as conn:
-            conn.execute(
-                """
-                UPDATE taka_orders
-                SET status='submitted',
-                    h2h_order_id=?,
-                    h2h_status=?,
-                    h2h_response=?
-                WHERE id=?
-                """,
-                (
-                    str(h2h_id),
-                    h2h_status,
-                    json.dumps(result, ensure_ascii=False),
-                    order_id,
-                ),
-            )
-
-        await context.bot.send_message(
-            row["user_id"],
-            f"✅ تمت الموافقة على طلب Taka Live #{order_id} "
-            "وإرساله للمورد.\n"
-            f"حالة المورد: {h2h_status}\n"
-            "سيتم إشعارك عند تحديث الحالة."
-        )
-
-        await update.callback_query.edit_message_reply_markup(
-            reply_markup=None
-        )
-
-        await update.callback_query.message.reply_text(
-            f"تم إرسال طلب Taka #{order_id} للمورد.\n"
-            f"رقم المورد: {h2h_id}\n"
-            f"الحالة: {h2h_status}\n"
-            "استلام الطلب لا يعني اكتمال الشحن."
-        )
-
-    except Exception as e:
-        logger.exception("Taka order submission failed")
-
-        with db() as conn:
-            conn.execute(
-                """
-                UPDATE taka_orders
-                SET status='submission_error', h2h_response=?
-                WHERE id=?
-                """,
-                (str(e)[:1500], order_id),
-            )
-
-        await update.callback_query.message.reply_text(
-            f"تعذر تأكيد إرسال الطلب #{order_id}.\n"
-            f"الخطأ: {str(e)[:700]}\n"
-            f"مرجع المورد: {reference}\n"
-            "لا تعاود الموافقة قبل فحص المرجع لدى المورد."
-        )
-
-
-# =====================================================
-# RECEIVE TEXT
-# =====================================================
-
-async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_blocked(update.effective_user.id):
-        await update.message.reply_text(
-            "تم إيقاف استخدامك للبوت."
-        )
-        return
-
-    if not update.message or not update.message.text:
-        return
-
-    state = context.user_data.get("state")
-
-    if state == WAIT_ACCOUNT_ID:
-        account_id = update.message.text.strip()
-
-        if len(account_id) < 2 or len(account_id) > 80:
-            await update.message.reply_text(
-                "المعرف غير واضح. أرسله مرة أخرى."
-            )
-            return
-
-        context.user_data["account_id"] = account_id
-        context.user_data["state"] = WAIT_RECEIPT
-
-        await update.message.reply_text(
-            "تم حفظ ID الحساب.\n"
-            "أرسل الآن صورة واضحة لإيصال الدفع."
-        )
-
-    elif state == WAIT_TAKA_ID:
-        account_id = update.message.text.strip()
-
-        if not re.fullmatch(r"[A-Za-z0-9_-]{3,80}", account_id):
-            await update.message.reply_text(
-                "صيغة ID غير مقبولة. أرسل ID كما يظهر في حساب Taka Live."
-            )
-            return
-
-        await update.message.reply_text(
-            "⏳ جارٍ فحص ID لدى المورد..."
-        )
+        action, order_text = data.split(":", 1)
 
         try:
-            game, player_name = await lookup_taka_player(account_id)
+            order_id = int(order_text)
+        except ValueError:
+            await query.message.reply_text("رقم الطلب غير صحيح.")
+            return
 
-            products = await get_taka_products()
-
-            if not products:
-                await update.message.reply_text(
-                    "تم التحقق من الحساب، لكن لم يعرض المورد "
-                    "باقات مطابقة لـ Taka Live.\n"
-                    "لم يتم إنشاء أي طلب شحن."
-                )
-                context.user_data.clear()
-                return
-
-            context.user_data["taka_account_id"] = account_id
-            context.user_data["taka_player_name"] = player_name
-            context.user_data["taka_game_code"] = game["code"]
-            context.user_data["taka_products"] = products
-            context.user_data["state"] = TAKA_CHOOSE_PRODUCT
-
-            rows = []
-
-            for product in products[:40]:
-                price = int(product.get("price", 0) or 0)
-
-                rows.append([
-                    InlineKeyboardButton(
-                        f"{product.get('name', product.get('code'))} "
-                        f"— {price:,} IDR",
-                        callback_data=f"taka_product:{product['code']}",
-                    )
-                ])
-
-            rows.append([
-                InlineKeyboardButton(
-                    "إلغاء",
-                    callback_data="cancel"
-                )
-            ])
-
-            await update.message.reply_text(
-                "✅ تم التحقق من الحساب لدى المورد.\n"
-                f"🎮 الاسم: {player_name}\n"
-                f"🆔 ID: {account_id}\n\n"
-                "اختر الباقة:",
-                reply_markup=InlineKeyboardMarkup(rows),
-            )
-
-        except Exception as e:
-            logger.exception("Taka lookup/catalog issue")
-
-            await update.message.reply_text(
-                "❌ لم نتمكن من تأكيد الحساب أو تجهيز الباقات.\n"
-                f"{str(e)[:700]}\n"
-                "لم يتم إنشاء طلب شحن."
-            )
-
-            context.user_data.clear()
-
-    else:
-        await update.message.reply_text(
-            "اختر أحد الأزرار أو اكتب /start للبدء.",
-            reply_markup=main_keyboard(),
+        await process_admin_order(
+            query, context, order_id, action
         )
 
 
-# =====================================================
-# RECEIVE PAYMENT RECEIPT
-# =====================================================
+# ================== تفاصيل الطلب ==================
 
-async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_blocked(update.effective_user.id):
-        await update.message.reply_text(
-            "تم إيقاف استخدامك للبوت."
-        )
-        return
+async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    register_user(user)
 
     state = context.user_data.get("state")
 
-    if state not in (WAIT_RECEIPT, WAIT_TAKA_RECEIPT):
+    if state == WAIT_ASIA_DETAILS:
+        details = update.message.text.strip()
+
+        if len(details) < 3 or len(details) > 200:
+            await update.message.reply_text(
+                "التفاصيل غير واضحة. أرسلها مرة أخرى."
+            )
+            return
+
+        context.user_data["account_details"] = details
+        context.user_data["state"] = WAIT_ASIA_RECEIPT
+
         await update.message.reply_text(
-            "ابدأ عبر /start ثم اختر خدمة الشحن."
+            "تم استلام التفاصيل.\n"
+            "أرسل الآن صورة إيصال الدفع حتى يصل الطلب للمشرف."
+        )
+        return
+
+    await update.message.reply_text(
+        "اختر خدمة من القائمة أو اكتب /start.",
+        reply_markup=main_keyboard(),
+    )
+
+
+# ================== استقبال الإيصال ==================
+
+async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    register_user(user)
+
+    if context.user_data.get("state") != WAIT_ASIA_RECEIPT:
+        await update.message.reply_text(
+            "ابدأ طلباً جديداً من القائمة أولاً."
         )
         return
 
     if ADMIN_ID == 0:
         await update.message.reply_text(
-            "البوت غير مكتمل الإعداد: اضبط ADMIN_ID."
+            "إعداد المشرف غير مكتمل. يرجى التواصل مع الإدارة."
         )
         return
 
+    key = context.user_data.get("package_key")
+    details = context.user_data.get("account_details")
+
+    if key not in ASIA_PACKAGES or not details:
+        context.user_data.clear()
+        await update.message.reply_text(
+            "انتهت بيانات الطلب. اكتب /start وابدأ من جديد."
+        )
+        return
+
+    item = ASIA_PACKAGES[key]
+    price = item["price"]
     photo = update.message.photo[-1]
-    user = update.effective_user
+    username = user.username or user.full_name
 
-    username = (
-        f"@{user.username}"
-        if user.username
-        else user.full_name
-    )
-
-    # ---------------- Manual order ----------------
-
-    if state == WAIT_RECEIPT:
-        key = context.user_data.get("package_key")
-        account_id = context.user_data.get("account_id")
-
-        if key not in PACKAGES or not account_id:
-            context.user_data.clear()
-
-            await update.message.reply_text(
-                "انتهت بيانات الطلب. اكتب /start."
-            )
-            return
-
-        item = PACKAGES[key]
-
-        with db() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO orders
-                (
-                    user_id, username, account_id,
-                    package_key, package_name, price,
-                    receipt_file_id, status, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-                """,
-                (
-                    user.id,
-                    username,
-                    account_id,
-                    key,
-                    item["name"],
-                    item["price"],
-                    photo.file_id,
-                    now_iso(),
-                ),
-            )
-
-            order_id = cur.lastrowid
-
-        caption = (
-            f"🆕 طلب شحن يدوي #{order_id}\n"
-            f"👤 العميل: {username}\n"
-            f"🆔 الحساب: {account_id}\n"
-            f"📦 الباقة: {item['name']}\n"
-            f"💰 السعر: {item['price']}\n"
-            "🕒 بانتظار المراجعة"
-        )
-
-        try:
-            await context.bot.send_photo(
-                ADMIN_ID,
-                photo.file_id,
-                caption=caption,
-                reply_markup=admin_keyboard("manual", order_id),
-            )
-
-        except Exception:
-            logger.exception("Could not notify admin")
-
-            await update.message.reply_text(
-                f"تم تسجيل الطلب #{order_id} لكن تعذر إرسال إشعار للمشرف."
-            )
-
-            context.user_data.clear()
-            return
-
-        await update.message.reply_text(
-            f"✅ تم استلام طلبك اليدوي #{order_id}.\n"
-            "الإيصال قيد مراجعة الإدارة.",
-            reply_markup=main_keyboard(),
-        )
-
-        context.user_data.clear()
-        return
-
-    # ---------------- Taka order ----------------
-
-    product = context.user_data.get("taka_product")
-    account_id = context.user_data.get("taka_account_id")
-    player_name = context.user_data.get("taka_player_name")
-
-    if not product or not account_id or not player_name:
-        context.user_data.clear()
-
-        await update.message.reply_text(
-            "انتهت بيانات الطلب. اكتب /start."
-        )
-        return
-
-    price = int(product.get("price", 0) or 0)
-    max_price = int(product.get("price_max", price) or price)
-
-    if max_price < price:
-        max_price = price
-
-    reference = f"tg-{user.id}-{uuid.uuid4().hex[:16]}"
-
+    # تسجيل الطلب وخصم المبلغ ضمن معاملة واحدة
     with db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO taka_orders
-            (
-                user_id, username, account_id, player_name,
-                product_code, product_name, price_idr,
-                max_price_idr, receipt_file_id, status,
-                h2h_reference, created_at
+        conn.execute("BEGIN IMMEDIATE")
+
+        wallet = conn.execute(
+            "SELECT balance FROM users WHERE user_id=?",
+            (user.id,),
+        ).fetchone()
+
+        balance = wallet["balance"] if wallet else 0
+
+        if balance < price:
+            await update.message.reply_text(
+                f"رصيدك غير كافٍ.\n"
+                f"السعر: {price:,} دينار\n"
+                f"رصيدك: {balance:,} دينار\n"
+                "تواصل مع المشرف لإضافة رصيد."
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-            """,
-            (
-                user.id,
-                username,
-                account_id,
-                player_name,
-                product["code"],
-                product.get("name", product["code"]),
-                price,
-                max_price,
-                photo.file_id,
-                reference,
-                now_iso(),
-            ),
+            context.user_data.clear()
+            return
+
+        conn.execute(
+            "UPDATE users SET balance=balance-? WHERE user_id=?",
+            (price, user.id),
         )
+
+        cur = conn.execute("""
+            INSERT INTO orders
+            (user_id, username, service, account_details,
+             package_key, package_name, price, receipt_file_id,
+             status, created_at)
+            VALUES (?, ?, 'AsiaCell', ?, ?, ?, ?, ?, 'pending', ?)
+        """, (
+            user.id,
+            username,
+            details,
+            key,
+            item["name"],
+            price,
+            photo.file_id,
+            datetime.now(timezone.utc).isoformat(),
+        ))
 
         order_id = cur.lastrowid
 
     caption = (
-        f"🎮 طلب Taka Live #{order_id}\n"
+        f"🆕 طلب آسيا سيل #{order_id}\n"
         f"👤 العميل: {username}\n"
-        f"🆔 ID: {account_id}\n"
-        f"👑 الاسم المتحقق: {player_name}\n"
-        f"📦 الباقة: {product.get('name')}\n"
-        f"💰 سعر المورد: {price:,} IDR\n"
-        f"🧾 مرجع H2H: {reference}\n"
-        "🕒 بانتظار مراجعة الدفع."
+        f"🆔 رقم المستخدم: {user.id}\n"
+        f"📱 التفاصيل: {details}\n"
+        f"📦 الباقة: {item['name']}\n"
+        f"💰 السعر: {price:,} دينار\n"
+        f"💳 تم حجز المبلغ من المحفظة\n"
+        f"⏳ الحالة: بانتظار مراجعة المشرف"
     )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "✅ قبول الطلب",
+            callback_data=f"approve:{order_id}",
+        ),
+        InlineKeyboardButton(
+            "❌ رفض الطلب وإرجاع الرصيد",
+            callback_data=f"reject:{order_id}",
+        ),
+    ]])
 
     try:
         await context.bot.send_photo(
-            ADMIN_ID,
-            photo.file_id,
+            chat_id=ADMIN_ID,
+            photo=photo.file_id,
             caption=caption,
-            reply_markup=admin_keyboard("taka", order_id),
+            reply_markup=keyboard,
         )
-
     except Exception:
-        logger.exception("Could not notify admin about Taka order")
+        logger.exception("Failed to notify admin")
+
+        # إذا تعذر إرسال الطلب للمشرف، نعيد المبلغ ونلغي الطلب
+        with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, user_id, price FROM orders WHERE id=?",
+                (order_id,),
+            ).fetchone()
+
+            if row and row["status"] == "pending":
+                conn.execute(
+                    "UPDATE orders SET status='rejected' WHERE id=?",
+                    (order_id,),
+                )
+                conn.execute(
+                    "UPDATE users SET balance=balance+? WHERE user_id=?",
+                    (row["price"], row["user_id"]),
+                )
 
         await update.message.reply_text(
-            f"تم تسجيل طلب Taka #{order_id} "
-            "لكن تعذر إرسال إشعار للمشرف."
+            "تعذر إرسال الطلب للمشرف. تمت إعادة المبلغ إلى محفظتك."
         )
-
         context.user_data.clear()
         return
 
     await update.message.reply_text(
-        f"✅ تم استلام طلب Taka Live #{order_id}.\n"
-        f"الحساب: {player_name}\n"
-        f"الباقة: {product.get('name')}\n"
-        "الإيصال قيد مراجعة الإدارة.",
+        f"✅ تم تسجيل طلبك رقم #{order_id}.\n"
+        "طلبك الآن بانتظار مراجعة المشرف.\n"
+        f"رصيدك المتبقي: {get_balance(user.id):,} دينار.",
         reply_markup=main_keyboard(),
     )
 
     context.user_data.clear()
 
 
-# =====================================================
-# ERROR HANDLER
-# =====================================================
+# ================== معالجة قرار المشرف ==================
 
-async def error_handler(
-    update: object,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    logger.error(
-        "Unhandled exception",
-        exc_info=context.error
+async def process_admin_order(query, context, order_id, action):
+    new_status = "approved" if action == "approve" else "rejected"
+
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        row = conn.execute(
+            "SELECT * FROM orders WHERE id=?",
+            (order_id,),
+        ).fetchone()
+
+        if not row:
+            await query.message.reply_text("الطلب غير موجود.")
+            return
+
+        if row["status"] != "pending":
+            await query.message.reply_text(
+                "تمت معالجة هذا الطلب سابقاً."
+            )
+            return
+
+        conn.execute(
+            "UPDATE orders SET status=? WHERE id=?",
+            (new_status, order_id),
+        )
+
+        if action == "reject":
+            conn.execute(
+                "UPDATE users SET balance=balance+? WHERE user_id=?",
+                (row["price"], row["user_id"]),
+            )
+
+    if action == "approve":
+        message = (
+            f"✅ تم قبول طلب آسيا سيل رقم #{order_id}.\n"
+            "يرجى متابعة تنفيذ الشحن مع العميل."
+        )
+    else:
+        message = (
+            f"❌ تم رفض طلب آسيا سيل رقم #{order_id}.\n"
+            f"تمت إعادة {row['price']:,} دينار إلى محفظتك."
+        )
+
+    try:
+        await context.bot.send_message(
+            chat_id=row["user_id"],
+            text=message,
+        )
+    except Exception:
+        logger.exception("Could not notify user")
+
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text(
+        f"تم تحديث الطلب #{order_id} إلى: {new_status}"
     )
 
 
-# =====================================================
-# MAIN - SKYHOST WORKER POLLING
-# =====================================================
+# ================== أوامر المشرف ==================
+
+async def addbalance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("هذا الأمر للمشرف فقط.")
+        return
+
+    if len(context.args) != 2:
+        await update.message.reply_text(
+            "طريقة الاستخدام:\n"
+            "/addbalance رقم_المستخدم المبلغ\n\n"
+            "مثال:\n"
+            "/addbalance 123456789 10000"
+        )
+        return
+
+    try:
+        user_id = int(context.args[0])
+        amount = int(context.args[1])
+    except ValueError:
+        await update.message.reply_text("تأكد من كتابة الأرقام بشكل صحيح.")
+        return
+
+    if user_id <= 0 or amount <= 0:
+        await update.message.reply_text("الرقم والمبلغ يجب أن يكونا أكبر من صفر.")
+        return
+
+    add_balance(user_id, amount)
+
+    await update.message.reply_text(
+        f"✅ تمت إضافة {amount:,} دينار إلى محفظة المستخدم {user_id}."
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"💰 تمت إضافة {amount:,} دينار إلى محفظتك."
+                 f"\nرصيدك الحالي: {get_balance(user_id):,} دينار.",
+        )
+    except Exception:
+        logger.warning("Could not notify user %s", user_id)
+
+
+async def admin_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("هذا الأمر للمشرف فقط.")
+        return
+
+    if len(context.args) != 1:
+        await update.message.reply_text(
+            "الاستخدام: /checkbalance رقم_المستخدم"
+        )
+        return
+
+    try:
+        user_id = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("رقم المستخدم غير صحيح.")
+        return
+
+    await update.message.reply_text(
+        f"رصيد المستخدم {user_id}: {get_balance(user_id):,} دينار."
+    )
+
+
+# ================== الأخطاء والتشغيل ==================
+
+async def error_handler(update, context):
+    logger.error(
+        "Unhandled exception",
+        exc_info=context.error,
+    )
+
 
 def main():
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "اضبط BOT_TOKEN في متغيرات البيئة."
-        )
+        raise RuntimeError("أضف BOT_TOKEN في متغيرات Render.")
 
     if ADMIN_ID == 0:
-        raise RuntimeError(
-            "اضبط ADMIN_ID على رقم حساب المشرف."
-        )
+        raise RuntimeError("أضف ADMIN_ID في متغيرات Render.")
 
     init_db()
 
@@ -1273,31 +620,36 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(CommandHandler("block", block_command))
-    app.add_handler(CommandHandler("unblock", unblock_command))
-    app.add_handler(CommandHandler("taka_status", taka_status_command))
+    app.add_handler(CommandHandler("balance", balance_command))
+    app.add_handler(CommandHandler("addbalance", addbalance))
+    app.add_handler(CommandHandler("checkbalance", admin_balance))
 
     app.add_handler(CallbackQueryHandler(buttons))
-
+    app.add_handler(MessageHandler(filters.PHOTO, receive_photo))
     app.add_handler(
-        MessageHandler(filters.PHOTO, receive_photo)
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            receive_text
-        )
+        MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text)
     )
 
     app.add_error_handler(error_handler)
 
-    logger.info("Starting Telegram bot using Polling on SKYHOST")
+    host = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+    if not host:
+        raise RuntimeError(
+            "لم يتم العثور على RENDER_EXTERNAL_HOSTNAME في Render."
+        )
 
-    app.run_polling(
+    port = int(os.getenv("PORT", "10000"))
+    webhook_url = f"https://{host}/{WEBHOOK_PATH}"
+
+    logger.info("Starting webhook: %s", webhook_url)
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path=WEBHOOK_PATH,
+        webhook_url=webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
         drop_pending_updates=False,
-        allowed_updates=Update.ALL_TYPES,
     )
 
 
